@@ -124,13 +124,10 @@ jobs:
 
               private class Preset(val label: Int, val emoji: String, val ratio: Float?)
 
-              // ratio: null = অফ, >1 চিকন, <1 মোটা। ইচ্ছেমতো বদলাতে পারবেন।
+              // ratio: null = অফ। মেয়ের ভয়েস অটো-ম্যাচ হয় (ভিডিওর মেয়ের পিচ ≈ 208 Hz)।
               private val presets = listOf(
                   Preset(R.string.voice_off, "🔇", null),
-                  Preset(R.string.voice_girl, "👧", 1.4f),
-                  Preset(R.string.voice_boy, "👦", 0.82f),
-                  Preset(R.string.voice_child, "🧒", 1.8f),
-                  Preset(R.string.voice_adult, "🧔", 0.62f)
+                  Preset(R.string.voice_girl, "👧", 1.5f)
               )
 
               private lateinit var wm: WindowManager
@@ -320,10 +317,12 @@ jobs:
                   val r = p.ratio
                   if (r == null) {
                       engine.muted = true
+                      engine.autoTarget = 0f
                       bubble?.text = "🎤"
                       bubble?.background = circle(Color.parseColor("#E53935"))
                   } else {
                       engine.ratio = r
+                      engine.autoTarget = TARGET_F0
                       engine.muted = false
                       bubble?.text = p.emoji
                       bubble?.background = circle(Color.parseColor("#43A047"))
@@ -343,6 +342,7 @@ jobs:
               companion object {
                   const val ACTION_STOP = "com.yes.voicechanger.STOP"
                   const val CHANNEL_ID = "voice_changer"
+                  const val TARGET_F0 = 208f   // ভিডিওর মেয়ের গড় পিচ (Hz)
               }
           }
           END_OF_FILE
@@ -548,6 +548,32 @@ jobs:
 
               @Volatile var ratio: Float = 1f
               @Volatile var muted: Boolean = true
+              @Volatile var autoTarget: Float = 0f   // >0 হলে নিজে থেকে এই পিচে মিলিয়ে নেবে
+              private val hist = ShortArray(4096)
+              private var smoothF0 = 120f
+
+              private fun trackPitch(buf: ShortArray, n: Int): Float {
+                  System.arraycopy(hist, n, hist, 0, hist.size - n)
+                  System.arraycopy(buf, 0, hist, hist.size - n, n)
+                  val m = hist.size / 4
+                  val d = FloatArray(m) { i ->
+                      (hist[i * 4] + hist[i * 4 + 1] + hist[i * 4 + 2] + hist[i * 4 + 3]) / 131072f
+                  }
+                  var energy = 0f
+                  for (v in d) energy += v * v
+                  if (energy / m < 0.0004f) return 0f
+                  val minLag = 11025 / 400
+                  val maxLag = 11025 / 70
+                  var best = 0f
+                  var bestLag = 0
+                  for (lag in minLag..maxLag) {
+                      var sum = 0f
+                      for (i in 0 until m - lag) sum += d[i] * d[i + lag]
+                      if (sum > best) { best = sum; bestLag = lag }
+                  }
+                  if (bestLag == 0 || best / energy < 0.5f) return 0f
+                  return 11025f / bestLag
+              }
               @Volatile private var running = false
               private var thread: Thread? = null
 
@@ -607,6 +633,11 @@ jobs:
                           while (running) {
                               val n = recorder.read(inBuf, 0, inBuf.size)
                               if (n <= 0) continue
+                              if (autoTarget > 0f) {
+                                  val f0 = trackPitch(inBuf, n)
+                                  if (f0 > 0f) smoothF0 = smoothF0 * 0.85f + f0 * 0.15f
+                                  ratio = (autoTarget / smoothF0).coerceIn(1.0f, 2.6f)
+                              }
                               shifter.ratio = ratio
                               shifter.process(inBuf, outBuf, n)
                               if (!muted) track.write(outBuf, 0, n)
@@ -636,7 +667,7 @@ jobs:
           <resources>
               <string name="app_name">ভয়েস চেঞ্জার</string>
               <string name="main_title">🎤 ভয়েস চেঞ্জার</string>
-              <string name="main_desc">স্টার্ট চাপলে স্ক্রিনে একটা ভাসমান বাটন আসবে। গেমে ঢুকে ওই বাটনে চাপলে মেয়ে, ছেলে, বাচ্চা ও বড় মানুষের ভয়েস দেখা যাবে।</string>
+              <string name="main_desc">স্টার্ট চাপলে স্ক্রিনে একটা ভাসমান বাটন আসবে। গেমে ঢুকে ওই বাটনে চাপলে "মেয়ের ভয়েস" অন করতে পারবেন — আপনার ভয়েস নিজে থেকেই ভিডিওর মেয়ের পিচে মিলে যাবে।</string>
               <string name="btn_start">▶  স্টার্ট</string>
               <string name="btn_stop">⏹  বন্ধ করুন</string>
               <string name="status_off">অবস্থা: বন্ধ</string>
@@ -645,10 +676,7 @@ jobs:
               <string name="need_mic">মাইকের পারমিশন দিতে হবে</string>
               <string name="note">টিপস: হেডফোন খুলে রাখুন এবং ফোনের মিডিয়া ভলিউম বাড়ান, তাহলে গেমের মাইক আপনার বদলানো ভয়েস ধরবে।</string>
               <string name="voice_off">অফ (আসল ভয়েস)</string>
-              <string name="voice_girl">মেয়ে</string>
-              <string name="voice_boy">ছেলে</string>
-              <string name="voice_child">বাচ্চা</string>
-              <string name="voice_adult">বড় মানুষ</string>
+              <string name="voice_girl">মেয়ের ভয়েস (ভিডিওর মত)</string>
               <string name="close_app">অ্যাপ বন্ধ করুন</string>
               <string name="notif_text">ভয়েস চেঞ্জার চালু আছে</string>
               <string name="notif_stop">বন্ধ</string>
