@@ -144,9 +144,14 @@ jobs:
                   super.onCreate()
                   wm = getSystemService(WINDOW_SERVICE) as WindowManager
                   startAsForeground()
-                  engine.start {
-                      handler.post { Toast.makeText(this, R.string.mic_error, Toast.LENGTH_LONG).show() }
-                  }
+                  engine.start(
+                      onError = {
+                          handler.post { Toast.makeText(this, R.string.mic_error, Toast.LENGTH_LONG).show() }
+                      },
+                      onSilenced = {
+                          handler.post { Toast.makeText(this, R.string.mic_silenced, Toast.LENGTH_LONG).show() }
+                      }
+                  )
                   showBubble()
               }
 
@@ -541,6 +546,7 @@ jobs:
           import android.media.AudioRecord
           import android.media.AudioTrack
           import android.media.MediaRecorder
+          import kotlin.math.abs
           import kotlin.math.max
 
           /** মাইক থেকে ভয়েস নেয় -> পিচ বদলায় -> স্পিকারে বাজায় (গেমের মাইক সেটা ধরে)। */
@@ -578,7 +584,7 @@ jobs:
               private var thread: Thread? = null
 
               @SuppressLint("MissingPermission")
-              fun start(onError: () -> Unit = {}) {
+              fun start(onError: () -> Unit = {}, onSilenced: () -> Unit = {}) {
                   if (running) return
                   running = true
                   thread = Thread {
@@ -630,9 +636,22 @@ jobs:
                           recorder.startRecording()
                           track.play()
 
+                          var zeroCount = 0
                           while (running) {
                               val n = recorder.read(inBuf, 0, inBuf.size)
                               if (n <= 0) continue
+                              var peak = 0
+                              for (k in 0 until n) {
+                                  val a = abs(inBuf[k].toInt())
+                                  if (a > peak) peak = a
+                              }
+                              // Android গেমের জন্য মাইক বন্ধ করে দিলে সব স্যাম্পল ০ আসে
+                              if (peak == 0) {
+                                  zeroCount++
+                                  if (zeroCount == 100) onSilenced()
+                              } else {
+                                  zeroCount = 0
+                              }
                               if (autoTarget > 0f) {
                                   val f0 = trackPitch(inBuf, n)
                                   if (f0 > 0f) smoothF0 = smoothF0 * 0.85f + f0 * 0.15f
@@ -640,6 +659,15 @@ jobs:
                               }
                               shifter.ratio = ratio
                               shifter.process(inBuf, outBuf, n)
+                              // ফিডব্যাক (চিঁ শব্দ) ঠেকাতে: কথা না বললে চুপ, কথা বললে আওয়াজ জোরালো
+                              if (peak < 500) {
+                                  java.util.Arrays.fill(outBuf, 0, n, 0.toShort())
+                              } else {
+                                  for (k in 0 until n) {
+                                      val v = (outBuf[k] * 2.2f).coerceIn(-32768f, 32767f)
+                                      outBuf[k] = v.toInt().toShort()
+                                  }
+                              }
                               if (!muted) track.write(outBuf, 0, n)
                           }
                       } catch (e: Exception) {
@@ -674,13 +702,14 @@ jobs:
               <string name="status_on">অবস্থা: চালু — ভাসমান বাটন দেখুন</string>
               <string name="need_overlay">"অন্য অ্যাপের উপরে দেখানো" পারমিশন চালু করে ফিরে এসে আবার স্টার্ট চাপুন</string>
               <string name="need_mic">মাইকের পারমিশন দিতে হবে</string>
-              <string name="note">টিপস: হেডফোন খুলে রাখুন এবং ফোনের মিডিয়া ভলিউম বাড়ান, তাহলে গেমের মাইক আপনার বদলানো ভয়েস ধরবে।</string>
+              <string name="note">টিপস: হেডফোন/ব্লুটুথ খুলে রাখুন, মিডিয়া ভলিউম একদম ফুল করুন, ফোন মুখের কাছে রাখুন। আগে ভয়েস অন করুন, তারপর গেম খুলুন।</string>
               <string name="voice_off">অফ (আসল ভয়েস)</string>
               <string name="voice_girl">মেয়ের ভয়েস (ভিডিওর মত)</string>
               <string name="close_app">অ্যাপ বন্ধ করুন</string>
               <string name="notif_text">ভয়েস চেঞ্জার চালু আছে</string>
               <string name="notif_stop">বন্ধ</string>
               <string name="mic_error">মাইক চালু করা যায়নি</string>
+              <string name="mic_silenced">গেম মাইক ধরে নিয়েছে — অ্যাপ আপনার গলা পাচ্ছে না (Android-এর নিয়ম)। গেমে মাইক চালুর আগে ভয়েস অন করুন।</string>
           </resources>
           END_OF_FILE
           cat > build.gradle.kts <<'END_OF_FILE'
