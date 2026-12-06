@@ -1,0 +1,694 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - name: Create project files
+        run: |
+          mkdir -p proj && cd proj
+          mkdir -p app
+          cat > app/build.gradle.kts <<'END_OF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.yes.voicechanger"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.yes.voicechanger"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          // কোনো বাইরের লাইব্রেরি (dependency) লাগে না — পিচ শিফটার নিজেই কোডে লেখা আছে।
+          END_OF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'END_OF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:label="@string/app_name"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".FloatingService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+              </application>
+          </manifest>
+          END_OF_FILE
+          mkdir -p app/src/main/java/com/yes/voicechanger
+          cat > app/src/main/java/com/yes/voicechanger/FloatingService.kt <<'END_OF_FILE'
+          package com.yes.voicechanger
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.graphics.drawable.Icon
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.WindowManager
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import kotlin.math.abs
+
+          class FloatingService : Service() {
+
+              private class Preset(val label: Int, val emoji: String, val ratio: Float?)
+
+              // ratio: null = অফ, >1 চিকন, <1 মোটা। ইচ্ছেমতো বদলাতে পারবেন।
+              private val presets = listOf(
+                  Preset(R.string.voice_off, "🔇", null),
+                  Preset(R.string.voice_girl, "👧", 1.4f),
+                  Preset(R.string.voice_boy, "👦", 0.82f),
+                  Preset(R.string.voice_child, "🧒", 1.8f),
+                  Preset(R.string.voice_adult, "🧔", 0.62f)
+              )
+
+              private lateinit var wm: WindowManager
+              private val engine = VoiceEngine()
+              private val handler = Handler(Looper.getMainLooper())
+              private var bubble: TextView? = null
+              private var bubbleLp: WindowManager.LayoutParams? = null
+              private var panel: LinearLayout? = null
+              private var selected = 0
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  startAsForeground()
+                  engine.start {
+                      handler.post { Toast.makeText(this, R.string.mic_error, Toast.LENGTH_LONG).show() }
+                  }
+                  showBubble()
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopSelf()
+                  }
+                  return START_NOT_STICKY
+              }
+
+              override fun onDestroy() {
+                  engine.stop()
+                  closePanel()
+                  try { bubble?.let { wm.removeView(it) } } catch (_: Exception) {}
+                  bubble = null
+                  super.onDestroy()
+              }
+
+              // ---------- Foreground notification ----------
+              private fun startAsForeground() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CHANNEL_ID, getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW)
+                  )
+                  val stopPi = PendingIntent.getService(
+                      this, 0,
+                      Intent(this, FloatingService::class.java).setAction(ACTION_STOP),
+                      PendingIntent.FLAG_IMMUTABLE
+                  )
+                  val stopAction = Notification.Action.Builder(
+                      Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+                      getString(R.string.notif_stop),
+                      stopPi
+                  ).build()
+
+                  val notification = Notification.Builder(this, CHANNEL_ID)
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentTitle(getString(R.string.app_name))
+                      .setContentText(getString(R.string.notif_text))
+                      .addAction(stopAction)
+                      .setOngoing(true)
+                      .build()
+
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  } else {
+                      startForeground(1, notification)
+                  }
+              }
+
+              // ---------- ভাসমান বাটন ----------
+              private fun overlayParams(): WindowManager.LayoutParams =
+                  WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  )
+
+              private fun showBubble() {
+                  val size = dp(56)
+                  val tv = TextView(this)
+                  tv.text = "🎤"
+                  tv.textSize = 24f
+                  tv.gravity = Gravity.CENTER
+                  tv.setTextColor(Color.WHITE)
+                  tv.background = circle(Color.parseColor("#E53935"))
+
+                  val lp = overlayParams()
+                  lp.width = size
+                  lp.height = size
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  lp.x = dp(8)
+                  lp.y = dp(200)
+
+                  tv.setOnTouchListener(object : View.OnTouchListener {
+                      var startX = 0
+                      var startY = 0
+                      var touchX = 0f
+                      var touchY = 0f
+                      var moved = false
+
+                      override fun onTouch(v: View, e: MotionEvent): Boolean {
+                          when (e.action) {
+                              MotionEvent.ACTION_DOWN -> {
+                                  startX = lp.x; startY = lp.y
+                                  touchX = e.rawX; touchY = e.rawY
+                                  moved = false
+                              }
+                              MotionEvent.ACTION_MOVE -> {
+                                  val dx = (e.rawX - touchX).toInt()
+                                  val dy = (e.rawY - touchY).toInt()
+                                  if (abs(dx) > 10 || abs(dy) > 10) moved = true
+                                  if (moved) {
+                                      lp.x = startX + dx
+                                      lp.y = startY + dy
+                                      wm.updateViewLayout(v, lp)
+                                      if (panel != null) closePanel()
+                                  }
+                              }
+                              MotionEvent.ACTION_UP -> if (!moved) togglePanel()
+                          }
+                          return true
+                      }
+                  })
+
+                  wm.addView(tv, lp)
+                  bubble = tv
+                  bubbleLp = lp
+              }
+
+              private fun togglePanel() {
+                  if (panel != null) closePanel() else openPanel()
+              }
+
+              private fun openPanel() {
+                  val bLp = bubbleLp ?: return
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(dp(8), dp(8), dp(8), dp(8))
+                  val bg = GradientDrawable()
+                  bg.setColor(Color.parseColor("#EE212121"))
+                  bg.cornerRadius = dp(16).toFloat()
+                  root.background = bg
+
+                  presets.forEachIndexed { i, p ->
+                      val label = p.emoji + "  " + getString(p.label)
+                      root.addView(makeRow(label, if (i == selected) "#E53935" else "#424242") { select(i) })
+                  }
+                  root.addView(makeRow("✖  " + getString(R.string.close_app), "#616161") { stopSelf() })
+
+                  val lp = overlayParams()
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  lp.x = bLp.x + dp(56) + dp(8)
+                  lp.y = bLp.y
+                  wm.addView(root, lp)
+                  panel = root
+              }
+
+              private fun makeRow(text: String, color: String, onClick: () -> Unit): TextView {
+                  val row = TextView(this)
+                  row.text = text
+                  row.textSize = 16f
+                  row.setTextColor(Color.WHITE)
+                  row.setPadding(dp(14), dp(10), dp(14), dp(10))
+                  val d = GradientDrawable()
+                  d.setColor(Color.parseColor(color))
+                  d.cornerRadius = dp(10).toFloat()
+                  row.background = d
+                  row.setOnClickListener { onClick() }
+                  val lp = LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                  )
+                  lp.bottomMargin = dp(6)
+                  row.layoutParams = lp
+                  return row
+              }
+
+              private fun closePanel() {
+                  try { panel?.let { wm.removeView(it) } } catch (_: Exception) {}
+                  panel = null
+              }
+
+              private fun select(i: Int) {
+                  selected = i
+                  val p = presets[i]
+                  val r = p.ratio
+                  if (r == null) {
+                      engine.muted = true
+                      bubble?.text = "🎤"
+                      bubble?.background = circle(Color.parseColor("#E53935"))
+                  } else {
+                      engine.ratio = r
+                      engine.muted = false
+                      bubble?.text = p.emoji
+                      bubble?.background = circle(Color.parseColor("#43A047"))
+                  }
+                  closePanel()
+              }
+
+              private fun circle(color: Int): GradientDrawable {
+                  val d = GradientDrawable()
+                  d.shape = GradientDrawable.OVAL
+                  d.setColor(color)
+                  return d
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              companion object {
+                  const val ACTION_STOP = "com.yes.voicechanger.STOP"
+                  const val CHANNEL_ID = "voice_changer"
+              }
+          }
+          END_OF_FILE
+          mkdir -p app/src/main/java/com/yes/voicechanger
+          cat > app/src/main/java/com/yes/voicechanger/MainActivity.kt <<'END_OF_FILE'
+          package com.yes.voicechanger
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private lateinit var status: TextView
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.gravity = Gravity.CENTER
+                  root.setPadding(dp(24), dp(24), dp(24), dp(24))
+                  root.setBackgroundColor(Color.parseColor("#FAFAFA"))
+
+                  val title = TextView(this)
+                  title.setText(R.string.main_title)
+                  title.textSize = 28f
+                  title.setTextColor(Color.parseColor("#212121"))
+                  title.gravity = Gravity.CENTER
+                  root.addView(title, wrap(bottom = 12))
+
+                  val desc = TextView(this)
+                  desc.setText(R.string.main_desc)
+                  desc.textSize = 16f
+                  desc.setTextColor(Color.parseColor("#424242"))
+                  desc.gravity = Gravity.CENTER
+                  root.addView(desc, wrap(bottom = 24))
+
+                  status = TextView(this)
+                  status.setText(R.string.status_off)
+                  status.textSize = 15f
+                  status.setTextColor(Color.parseColor("#757575"))
+                  status.gravity = Gravity.CENTER
+                  root.addView(status, wrap(bottom = 16))
+
+                  root.addView(button(R.string.btn_start, "#43A047") { proceed() }, wrap(bottom = 12))
+                  root.addView(button(R.string.btn_stop, "#E53935") { stopAll() }, wrap(bottom = 24))
+
+                  val note = TextView(this)
+                  note.setText(R.string.note)
+                  note.textSize = 13f
+                  note.setTextColor(Color.parseColor("#757575"))
+                  note.gravity = Gravity.CENTER
+                  root.addView(note, wrap())
+
+                  setContentView(root)
+              }
+
+              private fun proceed() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      val perms = if (Build.VERSION.SDK_INT >= 33)
+                          arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS)
+                      else
+                          arrayOf(Manifest.permission.RECORD_AUDIO)
+                      requestPermissions(perms, 1)
+                      return
+                  }
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, R.string.need_overlay, Toast.LENGTH_LONG).show()
+                      startActivity(
+                          Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+                      )
+                      return
+                  }
+                  startForegroundService(Intent(this, FloatingService::class.java))
+                  status.setText(R.string.status_on)
+                  status.setTextColor(Color.parseColor("#2E7D32"))
+              }
+
+              private fun stopAll() {
+                  stopService(Intent(this, FloatingService::class.java))
+                  status.setText(R.string.status_off)
+                  status.setTextColor(Color.parseColor("#757575"))
+              }
+
+              override fun onRequestPermissionsResult(
+                  requestCode: Int, permissions: Array<out String>, grantResults: IntArray
+              ) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                      proceed()
+                  } else {
+                      Toast.makeText(this, R.string.need_mic, Toast.LENGTH_LONG).show()
+                  }
+              }
+
+              private fun button(textRes: Int, color: String, onClick: () -> Unit): Button {
+                  val b = Button(this)
+                  b.setText(textRes)
+                  b.textSize = 18f
+                  b.setTextColor(Color.WHITE)
+                  val d = GradientDrawable()
+                  d.setColor(Color.parseColor(color))
+                  d.cornerRadius = dp(14).toFloat()
+                  b.background = d
+                  b.setOnClickListener { onClick() }
+                  return b
+              }
+
+              private fun wrap(bottom: Int = 0): LinearLayout.LayoutParams {
+                  val lp = LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                  )
+                  lp.bottomMargin = dp(bottom)
+                  return lp
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+          }
+          END_OF_FILE
+          mkdir -p app/src/main/java/com/yes/voicechanger
+          cat > app/src/main/java/com/yes/voicechanger/PitchShifter.kt <<'END_OF_FILE'
+          package com.yes.voicechanger
+
+          import kotlin.math.abs
+          import kotlin.math.floor
+
+          /**
+           * রিয়েল-টাইম পিচ শিফটার (দুই-ট্যাপ ডিলে-লাইন পদ্ধতি)।
+           * ratio > 1  -> চিকন/উঁচু ভয়েস (মেয়ে, বাচ্চা)
+           * ratio < 1  -> মোটা/নিচু ভয়েস (ছেলে, বড় মানুষ)
+           */
+          class PitchShifter(private val window: Int = 1024) {
+
+              private val size = 8192            // ২ এর পাওয়ার হতে হবে
+              private val mask = size - 1
+              private val buf = FloatArray(size)
+              private var w = 0
+              private var d1 = 0f
+              private var d2 = window / 2f
+
+              @Volatile
+              var ratio: Float = 1f
+
+              fun process(input: ShortArray, output: ShortArray, n: Int) {
+                  val step = 1f - ratio
+                  val wf = window.toFloat()
+                  for (i in 0 until n) {
+                      buf[w] = input[i] / 32768f
+
+                      d1 += step
+                      if (d1 >= wf) d1 -= wf else if (d1 < 0f) d1 += wf
+                      d2 += step
+                      if (d2 >= wf) d2 -= wf else if (d2 < 0f) d2 += wf
+
+                      val s = tap(d1) * gain(d1, wf) + tap(d2) * gain(d2, wf)
+                      val v = (s * 32767f).coerceIn(-32768f, 32767f)
+                      output[i] = v.toInt().toShort()
+
+                      w = (w + 1) and mask
+                  }
+              }
+
+              private fun gain(d: Float, wf: Float): Float = 1f - abs(2f * d / wf - 1f)
+
+              private fun tap(d: Float): Float {
+                  val pos = w - d
+                  val fl = floor(pos).toInt()
+                  val frac = pos - fl
+                  val a = buf[fl and mask]
+                  val b = buf[(fl + 1) and mask]
+                  return a + (b - a) * frac
+              }
+          }
+          END_OF_FILE
+          mkdir -p app/src/main/java/com/yes/voicechanger
+          cat > app/src/main/java/com/yes/voicechanger/VoiceEngine.kt <<'END_OF_FILE'
+          package com.yes.voicechanger
+
+          import android.annotation.SuppressLint
+          import android.media.AudioAttributes
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.AudioTrack
+          import android.media.MediaRecorder
+          import kotlin.math.max
+
+          /** মাইক থেকে ভয়েস নেয় -> পিচ বদলায় -> স্পিকারে বাজায় (গেমের মাইক সেটা ধরে)। */
+          class VoiceEngine {
+
+              @Volatile var ratio: Float = 1f
+              @Volatile var muted: Boolean = true
+              @Volatile private var running = false
+              private var thread: Thread? = null
+
+              @SuppressLint("MissingPermission")
+              fun start(onError: () -> Unit = {}) {
+                  if (running) return
+                  running = true
+                  thread = Thread {
+                      var recorder: AudioRecord? = null
+                      var track: AudioTrack? = null
+                      try {
+                          val rate = 44100
+                          val chunk = 1024
+                          val minRec = AudioRecord.getMinBufferSize(
+                              rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+                          )
+                          val minPlay = AudioTrack.getMinBufferSize(
+                              rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
+                          )
+
+                          recorder = AudioRecord(
+                              MediaRecorder.AudioSource.MIC, rate,
+                              AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                              max(minRec, chunk * 4)
+                          )
+                          if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                              onError()
+                              return@Thread
+                          }
+
+                          track = AudioTrack.Builder()
+                              .setAudioAttributes(
+                                  AudioAttributes.Builder()
+                                      .setUsage(AudioAttributes.USAGE_MEDIA)
+                                      .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                      .build()
+                              )
+                              .setAudioFormat(
+                                  AudioFormat.Builder()
+                                      .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                      .setSampleRate(rate)
+                                      .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                      .build()
+                              )
+                              .setBufferSizeInBytes(max(minPlay, chunk * 4))
+                              .setTransferMode(AudioTrack.MODE_STREAM)
+                              .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                              .build()
+
+                          val shifter = PitchShifter(1024)
+                          val inBuf = ShortArray(chunk)
+                          val outBuf = ShortArray(chunk)
+
+                          recorder.startRecording()
+                          track.play()
+
+                          while (running) {
+                              val n = recorder.read(inBuf, 0, inBuf.size)
+                              if (n <= 0) continue
+                              shifter.ratio = ratio
+                              shifter.process(inBuf, outBuf, n)
+                              if (!muted) track.write(outBuf, 0, n)
+                          }
+                      } catch (e: Exception) {
+                          onError()
+                      } finally {
+                          try { recorder?.stop() } catch (_: Exception) {}
+                          try { recorder?.release() } catch (_: Exception) {}
+                          try { track?.stop() } catch (_: Exception) {}
+                          try { track?.release() } catch (_: Exception) {}
+                          running = false
+                      }
+                  }.also { it.start() }
+              }
+
+              fun stop() {
+                  running = false
+                  try { thread?.join(400) } catch (_: Exception) {}
+                  thread = null
+              }
+          }
+          END_OF_FILE
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/strings.xml <<'END_OF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">ভয়েস চেঞ্জার</string>
+              <string name="main_title">🎤 ভয়েস চেঞ্জার</string>
+              <string name="main_desc">স্টার্ট চাপলে স্ক্রিনে একটা ভাসমান বাটন আসবে। গেমে ঢুকে ওই বাটনে চাপলে মেয়ে, ছেলে, বাচ্চা ও বড় মানুষের ভয়েস দেখা যাবে।</string>
+              <string name="btn_start">▶  স্টার্ট</string>
+              <string name="btn_stop">⏹  বন্ধ করুন</string>
+              <string name="status_off">অবস্থা: বন্ধ</string>
+              <string name="status_on">অবস্থা: চালু — ভাসমান বাটন দেখুন</string>
+              <string name="need_overlay">"অন্য অ্যাপের উপরে দেখানো" পারমিশন চালু করে ফিরে এসে আবার স্টার্ট চাপুন</string>
+              <string name="need_mic">মাইকের পারমিশন দিতে হবে</string>
+              <string name="note">টিপস: হেডফোন খুলে রাখুন এবং ফোনের মিডিয়া ভলিউম বাড়ান, তাহলে গেমের মাইক আপনার বদলানো ভয়েস ধরবে।</string>
+              <string name="voice_off">অফ (আসল ভয়েস)</string>
+              <string name="voice_girl">মেয়ে</string>
+              <string name="voice_boy">ছেলে</string>
+              <string name="voice_child">বাচ্চা</string>
+              <string name="voice_adult">বড় মানুষ</string>
+              <string name="close_app">অ্যাপ বন্ধ করুন</string>
+              <string name="notif_text">ভয়েস চেঞ্জার চালু আছে</string>
+              <string name="notif_stop">বন্ধ</string>
+              <string name="mic_error">মাইক চালু করা যায়নি</string>
+          </resources>
+          END_OF_FILE
+          cat > build.gradle.kts <<'END_OF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          END_OF_FILE
+          cat > gradle.properties <<'END_OF_FILE'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          END_OF_FILE
+          cat > settings.gradle.kts <<'END_OF_FILE'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "VoiceChanger"
+          include(":app")
+          END_OF_FILE
+
+      - name: Build debug APK
+        working-directory: proj
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VoiceChanger-APK
+          path: proj/app/build/outputs/apk/debug/app-debug.apk
